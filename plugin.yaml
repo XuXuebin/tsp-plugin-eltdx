@@ -1,6 +1,6 @@
 name: tsp_eltdx
 display_name: eltdx 原生行情 (通达信 7709)
-version: 1.0.14
+version: 1.0.16
 plugin_api_version: 1
 runtime: python
 entry: provider:EltdxProvider
@@ -23,7 +23,7 @@ homepage: https://github.com/eltdx/eltdx
 homepage_label: eltdx 上游仓库
 billing: none
 billing_note: 数据来自通达信公开行情服务器, 无需账号或付费; 请遵守数据提供方条款并控制请求频率。
-install_hint: 安装后到「数据源」页把需要的能力切到 eltdx 原生; 首次调用会解码内嵌 wheel 并解压约 6.2 MB 到 data/plugins/_vendor/eltdx-3.3.5, 耗时约 0.1~1 秒; 之后直接命中 .ready 标记, 不再解压。
+install_hint: 安装后到「数据源」页把需要的能力切到 eltdx 原生; 首次调用会解码内嵌 wheel 并解压约 6.5 MB 到 data/plugins/_vendor/eltdx-3.3.7, 耗时约 0.1~1 秒; 之后直接命中 .ready 标记, 不再解压。
 usage_notes:
   - volume 单位为「手」, amount 单位为「元」; 日K 为不复权原始价。
   - 分钟时间戳是北京墙钟 naive (不带时区), 与面板分钟线口径一致。
@@ -31,4 +31,6 @@ usage_notes:
   - 分钟K 等强一致取数失败会抛 ProviderRequestError, 不跨源降级。
   - 五档盘口按 100 只一批请求 0x0547, 快照接口只有一档, 五档必须单独取。
   - 财务五表走 TQLEX 7615 长连接池, 结果在插件目录 cache/f10 下缓存 12 小时。
+  - "1.0.15+local1: 日K/分钟改用 eltdx 原生批量接口, 实测提速 2.7~135 倍; 新增 get_realtime_symbols() 补拉 ETF 实时。"
+  - "上游 eltdx 全市场快照只含 A 股, 不含 ETF/指数; 不实现 get_realtime_symbols 钩子会导致 ETF 实时退化为空。"
   - 实时快照的 name 取自通达信代码表 (进程内缓存一次), turnover_rate 为小数制 = 成交量(手)*100/流通股本, 分母缺失留 null。

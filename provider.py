@@ -43,7 +43,7 @@ import polars as pl
 # 面板的 custom/packages.py:168 import_module() 是裸 importlib.import_module,
 # 没有任何前置钩子可以注入 sys.path, 所以自举只能放在本模块的导入期完成。
 from . import bootstrap, f10
-from .client import close_client, get_client, to_std, to_tdx
+from .client import close_client, get_client, tdx_codes, to_std, to_tdx
 
 # 导入期自举结果。这里刻意不抛: 抛了 packages.build_provider() 只会看到
 # "插件加载失败，请检查开发文档中的 Provider 契约", 真正的失败原因(wheel 校验失败 /
@@ -80,6 +80,20 @@ _HIST_MAX_COUNT = 8000       # bars.get 单次 count 上限
 _ADJ_BAR_COUNT = 3000        # 除权配价用的日K根数
 _MINUTE_BARS_PER_DAY = 240
 _MINUTE_WORKERS = 8
+# 本地构建 (1.0.15+local1): 批量取数参数。
+# _DAILY_BATCH: 单批标的数; _DAILY_WORKERS: 批内并发 (不超过连接池 8)。
+# 过大反而触发通达信服务端限流 (实测同一命令二次执行从 88s 劣化到 >8min)。
+_DAILY_BATCH = 60
+_DAILY_WORKERS = 8
+# 每批之间的节流秒数。通达信服务端按累计请求收紧限流:
+# 实测同一命令连续执行, 第二次全市场从 88s 劣化到 >8min。
+# 小批 + 轻微节流在限流后仍稳定 (120 只 1.5~2.2s)。
+_DAILY_THROTTLE_S = 0.25
+_DAILY_RETRY_PAUSE_S = 1.0
+# 分钟批量: 单批标的数与批内并发。eltdx minutes.history 单请求返回一只,
+# 批内并发由 batch_size 控制 (不超过连接池 8)。
+_MINUTE_BATCH = 200
+_MINUTE_BATCH_WORKERS = 8
 
 # 分钟流式输出的分帧阈值(v1.0.5). 与官方内置源 tdxquant 同量级:
 # 单帧不超过 10 万行 / 50 个标的, 避免一次 yield 过大压满宿主内存;
@@ -522,36 +536,74 @@ class EltdxProvider:
         count = min(_HIST_MAX_COUNT, max(60, int(span * 0.76) + 30))
         client = get_client()
         total = len(symbol_list)
-        for index, symbol in enumerate(symbol_list, start=1):
-            code = to_tdx(symbol)
-            std = to_std(symbol)
-            try:
-                series = client.bars.get(code, period="day", count=count, adjust=None,
-                                        all_pages=True, page_size=800)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("eltdx 日K %s 失败: %s", std, exc)
+
+        # 本地构建 (1.0.15+local1): 批量取数。
+        # 原实现逐只串行 client.bars.get(code, ...): 实测 8 只日K 需 9.47s、
+        # 300 只超过 15 分钟仍未跑完, 全市场同步不可用。
+        # eltdx 原生 bars.get 支持 code 传 list 并用 batch_size 控制并发
+        # (见 eltdx/api/bars.py), 实测同样 8 只 0.07s (≈135×)。
+        # 这里按批取回, 再按 symbol 逐只 yield (保持 iter_daily 的流式契约不变)。
+        codes = [to_tdx(s) for s in symbol_list]
+        done = 0
+        # 本地构建 (1.0.15+local2): 整批取回后按批 yield, 而不是按 symbol 逐只 yield。
+        # local1 保持逐只 yield 后, 宿主 _sync_custom_daily 会对每帧做
+        # append_*_daily(合并数百个 date 分区) + _load_local_etf_daily(扫描全部
+        # 分区) + compute_enriched, 每只 ~3.4s, 1855 只 ETF 需要 ~1.75h (实测
+        # 2026-12-20 任务 33 分钟只跑到 563/1855)。按批 yield 后宿主每批只做
+        # 一次落盘, 开销被 60x 摊薄; 网络取数本身 60 只仅 ~4s (本地实测)。
+        for offset in range(0, len(codes), _DAILY_BATCH):
+            chunk_codes = codes[offset:offset + _DAILY_BATCH]
+            chunk_syms = symbol_list[offset:offset + _DAILY_BATCH]
+            series_map = None
+            for attempt in (1, 2):  # 连接池偶发 channel closed / 超时, 单次重试
+                try:
+                    series_map = client.bars.get(
+                        chunk_codes, period="day", count=count, adjust=None,
+                        all_pages=True, page_size=800, batch_size=_DAILY_WORKERS,
+                    )
+                    break
+                except Exception as exc:  # noqa: BLE001 — 单批失败只影响本批
+                    logger.warning(
+                        "eltdx 日K 批 %d 失败(%d 只, 第 %d 次): %s",
+                        offset, len(chunk_codes), attempt, exc,
+                    )
+                    if attempt == 1:
+                        time.sleep(_DAILY_RETRY_PAUSE_S)
+            if series_map is None:
+                done += len(chunk_codes)
                 if on_chunk_done:
-                    on_chunk_done(index, total)
+                    on_chunk_done(done, total)
                 continue
-            rows = []
-            for bar in getattr(series, "bars", ()) or ():
-                day = _compact_date(getattr(bar, "time", None))
-                if day is None or day < start or day > end:
-                    continue
-                rows.append({
-                    "symbol": std,
-                    "date": day,
-                    "open": _to_float(getattr(bar, "open", None)),
-                    "high": _to_float(getattr(bar, "high", None)),
-                    "low": _to_float(getattr(bar, "low", None)),
-                    "close": _to_float(getattr(bar, "close", None)),
-                    "volume": int(getattr(bar, "volume_lots", 0) or 0),
-                    "amount": _to_float(getattr(bar, "amount", None)) or 0.0,
-                })
-            if on_chunk_done:
-                on_chunk_done(index, total)
-            if rows:
-                yield pl.DataFrame(rows, schema=_DAILY_SCHEMA)
+            batch_rows: list[pl.DataFrame] = []
+            for symbol in chunk_syms:
+                code = to_tdx(symbol)
+                std = to_std(symbol)
+                series = series_map.get(code)
+                rows = []
+                for bar in getattr(series, "bars", ()) or ():
+                    day = _compact_date(getattr(bar, "time", None))
+                    if day is None or day < start or day > end:
+                        continue
+                    rows.append({
+                        "symbol": std,
+                        "date": day,
+                        "open": _to_float(getattr(bar, "open", None)),
+                        "high": _to_float(getattr(bar, "high", None)),
+                        "low": _to_float(getattr(bar, "low", None)),
+                        "close": _to_float(getattr(bar, "close", None)),
+                        "volume": int(getattr(bar, "volume_lots", 0) or 0),
+                        "amount": _to_float(getattr(bar, "amount", None)) or 0.0,
+                    })
+                done += 1
+                if on_chunk_done:
+                    on_chunk_done(done, total)
+                if rows:
+                    batch_rows.append(pl.DataFrame(rows, schema=_DAILY_SCHEMA))
+            if batch_rows:
+                yield pl.concat(batch_rows, how="diagonal_relaxed")
+            # 批间节流: 避免触发通达信服务端累计限流
+            if _DAILY_THROTTLE_S > 0:
+                time.sleep(_DAILY_THROTTLE_S)
 
     # ---------------------------------------------------------------- 除权因子
     def get_adj_factors(self, symbols, start_time=None, end_time=None, asset_type="stock",
@@ -686,12 +738,17 @@ class EltdxProvider:
                 on_chunk_done(current, total)
             return rows
 
-        jobs = [(sym, day) for day in days for sym in symbol_list]
+        # 本地构建 (1.0.15+local1): 历史分钟批量取数。
+        # 原实现 (标的 × 交易日) 逐个任务, 每个任务一次 7709 往返。
+        # eltdx 原生 minutes.history 支持 code 传 list + batch_size (见 eltdx/api/minutes.py),
+        # 这里按「交易日」分批, 批内一次取回该日全部标的。
         frames: list[pl.DataFrame] = []
-        with ThreadPoolExecutor(max_workers=_MINUTE_WORKERS) as pool:
-            for rows in pool.map(work, jobs):
-                if rows is not None and not rows.is_empty():
-                    frames.append(rows)
+        for day in days:
+            batch_frames = self._minute_rows_batch(client, symbol_list, day, today)
+            frames.extend(batch_frames)
+            if on_chunk_done:
+                on_chunk_done(min(total, done[0] + len(symbol_list)), total)
+            done[0] += len(symbol_list)
         if not frames:
             return pl.DataFrame(schema=_MINUTE_SCHEMA)
         return pl.concat(frames, how="diagonal_relaxed")
@@ -782,6 +839,84 @@ class EltdxProvider:
                 " (占 %.1f%%), 其余已返回",
                 failed, total, failed * 100.0 / total if total else 0.0,
             )
+
+    def _minute_rows_batch(self, client, symbols: list[str], day: date,
+                          today: date) -> list[pl.DataFrame]:
+        """批量取「同一交易日」的多只标的 1m K (本地构建 1.0.15+local1)。
+
+        与 _minute_rows 的口径完全一致, 只是把「逐只一次往返」换成
+        「一次请求取回整批」(eltdx 原生 minutes.history / bars.get 支持 code 传 list)。
+        批量失败或个别标的取不到时, 逐只回退 _minute_rows, 保证语义不变。
+        """
+        if not symbols:
+            return []
+        codes = [to_tdx(s) for s in symbols]
+        out: list[pl.DataFrame] = []
+        try:
+            if day >= today:
+                series_map = client.minutes.today(codes, batch_size=_MINUTE_BATCH_WORKERS)
+            else:
+                series_map = client.minutes.history(codes, day, batch_size=_MINUTE_BATCH_WORKERS)
+            for symbol in symbols:
+                code = to_tdx(symbol)
+                series = series_map.get(code)
+                points = getattr(series, "points", ()) or ()
+                if not points:
+                    continue
+                frame = self._points_to_frame(symbol, points, day)
+                if frame is not None and not frame.is_empty():
+                    out.append(frame)
+            return out
+        except Exception as exc:  # noqa: BLE001 — 批量失败逐只回退
+            logger.warning("eltdx 分钟批量 %s 失败(%d 只), 逐只回退: %s", day, len(symbols), exc)
+        for symbol in symbols:
+            frame = self._minute_rows(client, symbol, day, today)
+            if frame is not None and not frame.is_empty():
+                out.append(frame)
+        return out
+
+    def _points_to_frame(self, symbol: str, points, day: date) -> pl.DataFrame | None:
+        """minutes.history/today 的 points 序列 → canonical 分钟帧。
+
+        口径与 _minute_rows 的退化路径一致: 只有单一价格, 故 OHLC 同价;
+        amount 由 avg_price 或 price*volume*100 推导。
+        """
+        std = to_std(symbol)
+        rows: list[dict] = []
+        prev_amount = 0.0
+        cum_volume = 0.0
+        for point in points:
+            label = str(getattr(point, "time_label", "") or "")
+            if ":" not in label:
+                continue
+            try:
+                hour, minute = (int(x) for x in label.split(":")[:2])
+                stamp = datetime(day.year, day.month, day.day, hour, minute)
+            except (TypeError, ValueError):
+                continue
+            price = _to_float(getattr(point, "price", None))
+            if price is None:
+                continue
+            volume = float(getattr(point, "volume", 0) or 0)
+            avg = _to_float(getattr(point, "avg_price", None))
+            if avg and avg > 0:
+                cum_volume += volume
+                cum_amount = avg * cum_volume * 100
+                amount = round(cum_amount - prev_amount, 2)
+                prev_amount = cum_amount
+            else:
+                amount = round(price * volume * 100, 2)
+            rows.append({
+                "symbol": std,
+                "datetime": stamp,
+                "open": price,
+                "high": price,
+                "low": price,
+                "close": price,
+                "volume": volume,
+                "amount": amount,
+            })
+        return pl.DataFrame(rows, schema=_MINUTE_SCHEMA) if rows else None
 
     def _minute_rows(self, client, symbol: str, day: date, today: date) -> pl.DataFrame | None:
         """单标的单日 1m K.
@@ -1023,6 +1158,42 @@ class EltdxProvider:
             "session": None,
             "timestamp": _snapshot_ms(getattr(snap, "time_raw", None), now_ms),
         }
+
+    def get_realtime_symbols(self, symbols: list[str], *, asset_type: str = "stock") -> list[dict]:
+        """按码补拉快照里缺失的标的 (ETF 为主) —— 本地构建 (1.0.15+local1)。
+
+        为什么需要: eltdx 的全市场快照走 codes.all_stocks(), 实测 5655 只全是 A 股,
+        **不含 ETF / 指数**。宿主在自定义实时源分支里会把 `demand[asset] - received`
+        交给本方法; 不实现它, 切到本插件后 ETF 实时会直接退化为空
+        (自选里 ETF 会重新报「数据过期」)。
+        这里用同一 7709 协议按码补齐, 只补宿主明确点名的标的, 不做全市场 ETF 扫描。
+
+        口径与 get_realtime() 一致 (volume=手 / amount=元 / change_pct=小数制);
+        指数不在本方法范围 (宿主走 get_realtime_indices), 故 volume 不做 /100 换算。
+        """
+        wanted = [str(s) for s in (symbols or []) if s]
+        if not wanted:
+            return []
+        try:
+            client = get_client()
+            codes = tdx_codes(wanted)
+        except Exception as exc:  # noqa: BLE001 — 补拉失败不能打断行情轮询
+            logger.warning("eltdx 按码补拉失败(%s): %s", asset_type, exc)
+            return []
+        now = _now_ms()
+        rows: list[dict] = []
+        for offset in range(0, len(codes), _DEPTH_BATCH):
+            batch = codes[offset:offset + _DEPTH_BATCH]
+            try:
+                snaps = client.helpers.full_quotes(batch)
+            except Exception as exc:  # noqa: BLE001 — 单批失败不影响其它批
+                logger.warning("eltdx 按码补拉批 %d 失败(%d 只): %s", offset, len(batch), exc)
+                continue
+            for snap in snaps or []:
+                row = self._snapshot_row(snap, now)
+                if row:
+                    rows.append(row)
+        return rows
 
     def get_realtime_indices(self, symbols=None) -> list[dict] | None:
         """指数快照。软失败返回 None (保留上轮缓存)。"""

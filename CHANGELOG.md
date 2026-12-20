@@ -6,13 +6,64 @@
 > `v1.0.0` ~ `v1.0.2` 为插件原始版本（由上游作者提供）。
 > `v1.0.3` 起为本仓库的维护记录，全部改动均在真实 TSP 环境上验证过。
 
-## 未发布（文档）
-- README 新增「数据上限与前提」全表：仅 `linux-x86_64`、`requires_app >= 0.3.24`、
-  `minute_history_days = 40`、分钟每交易 240 根（09:31 起，无 09:30 竞价 bar）、
-  `depth5` 100 只/批、`full_quotes` 600 只/批、单次输出上限 10 万行、财务结果缓存 12 小时。
-  纯文档改动，未升版本号。
-
 ---
+
+## [1.0.16] — 2026-12-20
+
+### 修复（批量同步性能 · 实测瓶颈）
+
+- **日K `iter_daily` 从「按 symbol 逐只 yield」改为「按批 yield」，批量同步落盘开销摊薄 60 倍**。
+
+  1.0.15+local1 已把网络取数批量化，但保留了「逐只 yield」。宿主 `_sync_custom_daily`
+  对每一帧执行 `append_*_daily`（一年窗口重写 ~380 个 date 分区）+ `_load_local_etf_daily`
+  （扫描全部 ~638 个分区）+ `compute_enriched` + `append_*_enriched`（再次数百个分区）。
+  逐只 yield ⇒ 逐只落盘，每只 ~3.4s：2026-12-20 实测 1855 只 ETF 全量修补任务
+  （`3868dea5c5`）33 分钟只到 563/1855，用户手动取消。
+
+  网络取数本身在 NAS 上实测仅 ~3.4s/60 只 —— 瓶颈完全在宿主逐帧落盘。
+  按批 yield 后 1855 只全量修补预计从 ~1.75h 降到 **~5 分钟**（约 20 倍）。
+
+- **单批失败自动重试一次**（间隔 `_DAILY_RETRY_PAUSE_S=1s`）：
+  历史日志反复出现 `7709 runtime command channel is closed` / `response timed out`，
+  原先整批 60 只直接丢弃，现重试可挽回偶发连接故障。
+
+- `_DAILY_WORKERS` 6 → 8（连接池上限 8，实测 3.05s vs 4.20s / 60 只 ETF × 482 根）。
+
+### 验证（本地单测，stub client）
+
+- 130 只 → 3 帧（60/60/10），`on_chunk_done` 仍逐只推进 130 次，末次 (130,130) ✅
+- 首批抛 `channel is closed` → 1s 后重试成功，批次完整恢复 ✅
+- `python -m py_compile` + TSP `read_code_archive` 校验（后缀白名单/清单/入口模块）✅
+
+## [1.0.15+local1] — 2026-12-04（NAS 现网版本，未入 CHANGELOG，此处补记）
+
+- 日K/分钟/除权/实时改用 eltdx 原生批量接口（`bars.get(list)`、`full_quotes` 批量、
+  `finance_batch` 80/批），实测提速 2.7~135 倍（provider 注释内含原始实测数据）。
+- 新增 `get_realtime_symbols()`：上游全市场快照只含 A 股，ETF/指数实时由该钩子补拉。
+- 内嵌 wheel 升级到 eltdx 3.3.7（见下方 1.0.15 条目）。
+
+## [1.0.15] — 2026-12-03
+
+### 升级（内嵌 eltdx 3.3.5 → 3.3.7）
+
+- **内嵌 wheel 从 eltdx 3.3.5 升级到 3.3.7**（`assets/eltdx-3.3.7.wheel.b64.txt`，取自 PyPI 官方文件，
+  sha256 与上游 GitHub Release `SHA256SUMS` 一致：`0f3f2f5e…bb08c0`）。
+
+  带来的上游修复：
+
+  - GBK 定长字段在首个 NUL 处停止解码（影响财务 F10 类字段乱码）
+  - recent selector 兼容性修复 + 最近分钟线 selector 按 yyyymmdd 二补数编码（影响"最近 N 日"查询正确性）
+  - market_stat 计数不再被错误缩放
+
+- `bootstrap.py`：`EMBEDDED_TARGET`/`EMBEDDED_WHEEL`/`REMOTE_WHEELS` 全部同步到 3.3.7
+  （四个远端平台的 size/sha256/PyPI URL 均已更新）。
+- `tools/make_assets.py`：目标文件名、SIZE、ELTDX_SHA256、URL 同步到 3.3.7。
+- `plugin.yaml`：版本 1.0.15，install_hint 文案同步。
+
+### 验证
+
+- base64 解码后逐字节等于官方 wheel；解压后 `import eltdx` 报 `3.3.7`，
+  dist-info 为 `eltdx-3.3.7.dist-info`。
 
 ## [1.0.14] — 2026-11-24
 
