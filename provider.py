@@ -95,12 +95,14 @@ _DAILY_RETRY_PAUSE_S = 1.0
 _MINUTE_BATCH = 200
 _MINUTE_BATCH_WORKERS = 8
 
-# 分钟流式输出的分帧阈值(v1.0.5). 与官方内置源 tdxquant 同量级:
-# 单帧不超过 10 万行 / 50 个标的, 避免一次 yield 过大压满宿主内存;
-# 每取一个 (标的, 交易日) 后节流 0.08s, 防止打爆通达信服务器。
-_MINUTE_OUTPUT_ROWS = 100_000
-_MINUTE_OUTPUT_SYMBOLS = 50
+# 分钟流式输出的分帧阈值(v1.0.17).
+# 1.0.16 前为 50 只/10 万行: 全市场一天 yield ~112 帧, 宿主每帧都要整分区读-合并-排序-重写;
+# 放大到 1000 只/25 万行 (~15MB 内存), 单日分区重写降到 ~6 次 (约 18x), 同时保持内存有界。
+_MINUTE_OUTPUT_ROWS = 250_000
+_MINUTE_OUTPUT_SYMBOLS = 1000
 _MINUTE_INTERVAL_S = 0.08
+_MINUTE_BATCH_THROTTLE_S = 0.08
+_ADJ_PREV_CLOSE_BACKDAYS = 30
 # ------------------------------------------------- name / 流通股本 缓存
 # 名称: codes.all() 三市场合计约 4.0s, 每条 SecurityCode 都带 name, 一份缓存同时
 # 覆盖股票/指数/ETF (实测 (sh,600519)->贵州茅台 / (sz,399001)->深证成指)。
@@ -381,6 +383,57 @@ def availability() -> tuple[bool, str]:
     return True, "eltdx 就绪(原生库已就位, 连通性在取数时验证)"
 
 
+def _daily_bar_count(
+    start: date, end: date, today: date, *, floor: int = 5, cap: int = _HIST_MAX_COUNT,
+) -> int:
+    """按 [start, max(end, today)] 计算 bars.get 需要的根数 (v1.0.17).
+
+    TDX bars.get 没有 start/end 参数, 始终从「今天」往前数 count 根:
+    - 若按 (end - start) 算, 补历史单日 (end << today) 会取不到目标日;
+    - 旧实现保底 60 根, 导致当日增量 [today, today] 也要多拉 60 倍冗余数据。
+    系数 0.76 高于 A 股年交易日占比 (~243/365 ≈ 0.67), 另加 10 根覆盖调休/边界。
+    """
+    lookback_span = max(0, (max(end, today) - start).days)
+    return min(cap, max(floor, int(lookback_span * 0.76) + 10))
+
+
+def _bars_to_minute_frame(std: str, raw_bars, day: date) -> tuple[pl.DataFrame | None, dict[str, int]]:
+    """bars.get(1m) 原始 bar 序列 → canonical 分钟帧 + 诊断计数.
+
+    保留 v1.0.9~v1.0.12 的跨日过滤与 13:00→11:30 错标纠正, 供 _minute_rows
+    与 _minute_rows_batch 共用。
+    """
+    rows: list[dict] = []
+    stats = {"foreign": 0, "unparsed": 0, "relabeled": 0}
+    for b in raw_bars or ():
+        t = getattr(b, "time", None)
+        if t is None:
+            continue
+        if not hasattr(t, "hour"):
+            stats["unparsed"] += 1
+            continue
+        stamp = datetime(t.year, t.month, t.day, t.hour, t.minute)
+        if stamp.date() != day:
+            stats["foreign"] += 1
+            continue
+        if (stamp.hour, stamp.minute) == (13, 0):
+            stamp = stamp.replace(hour=11, minute=30)
+            stats["relabeled"] += 1
+        rows.append({
+            "symbol": std,
+            "datetime": stamp,
+            "open": _to_float(b.open),
+            "high": _to_float(b.high),
+            "low": _to_float(b.low),
+            "close": _to_float(b.close),
+            "volume": float(getattr(b, "volume_lots", 0) or 0),
+            "amount": _to_float(getattr(b, "amount", None)) or 0.0,
+        })
+    if not rows:
+        return None, stats
+    return pl.DataFrame(rows, schema=_MINUTE_SCHEMA), stats
+
+
 def _window_days(start: date, end: date) -> list[date]:
     days: list[date] = []
     cursor = start
@@ -413,12 +466,14 @@ def _filter_days_by_window(days: list[date], start_time, end_time) -> list[date]
     """
     if start_time is None and end_time is None:
         return days
-    st = start_time
-    et = end_time
-    if st is not None and getattr(st, "tzinfo", None) is not None:
-        st = st.astimezone(_BEIJING)
-    if et is not None and getattr(et, "tzinfo", None) is not None:
-        et = et.astimezone(_BEIJING)
+    st = start_time if isinstance(start_time, datetime) else None
+    et = end_time if isinstance(end_time, datetime) else None
+    if st is None and et is None:
+        return days
+    if st is not None:
+        st = st.astimezone(_BEIJING) if st.tzinfo is not None else st.replace(tzinfo=_BEIJING)
+    if et is not None:
+        et = et.astimezone(_BEIJING) if et.tzinfo is not None else et.replace(tzinfo=_BEIJING)
 
     out: list[date] = []
     for day in days:
@@ -529,11 +584,12 @@ class EltdxProvider:
         if not symbol_list:
             return
         start = _compact_date(start_time)
-        end = _compact_date(end_time) or date.today()
+        today_bj = _now_dt().date()
+        end = _compact_date(end_time) or today_bj
         if start is None:
             start = end - timedelta(days=365)
-        span = max(1, (end - start).days)
-        count = min(_HIST_MAX_COUNT, max(60, int(span * 0.76) + 30))
+        count = _daily_bar_count(start, end, today_bj)
+        all_pages = count > 800
         client = get_client()
         total = len(symbol_list)
 
@@ -542,15 +598,10 @@ class EltdxProvider:
         # 300 只超过 15 分钟仍未跑完, 全市场同步不可用。
         # eltdx 原生 bars.get 支持 code 传 list 并用 batch_size 控制并发
         # (见 eltdx/api/bars.py), 实测同样 8 只 0.07s (≈135×)。
-        # 这里按批取回, 再按 symbol 逐只 yield (保持 iter_daily 的流式契约不变)。
         codes = [to_tdx(s) for s in symbol_list]
         done = 0
-        # 本地构建 (1.0.15+local2): 整批取回后按批 yield, 而不是按 symbol 逐只 yield。
-        # local1 保持逐只 yield 后, 宿主 _sync_custom_daily 会对每帧做
-        # append_*_daily(合并数百个 date 分区) + _load_local_etf_daily(扫描全部
-        # 分区) + compute_enriched, 每只 ~3.4s, 1855 只 ETF 需要 ~1.75h (实测
-        # 2026-12-20 任务 33 分钟只跑到 563/1855)。按批 yield 后宿主每批只做
-        # 一次落盘, 开销被 60x 摊薄; 网络取数本身 60 只仅 ~4s (本地实测)。
+        # 本地构建 (1.0.15+local2 / 1.0.16): 整批取回后按批 yield, 而不是按 symbol 逐只 yield。
+        # 宿主每批只做一次 staging/合并, 避免小帧放大开销。
         for offset in range(0, len(codes), _DAILY_BATCH):
             chunk_codes = codes[offset:offset + _DAILY_BATCH]
             chunk_syms = symbol_list[offset:offset + _DAILY_BATCH]
@@ -559,7 +610,7 @@ class EltdxProvider:
                 try:
                     series_map = client.bars.get(
                         chunk_codes, period="day", count=count, adjust=None,
-                        all_pages=True, page_size=800, batch_size=_DAILY_WORKERS,
+                        all_pages=all_pages, page_size=800, batch_size=_DAILY_WORKERS,
                     )
                     break
                 except Exception as exc:  # noqa: BLE001 — 单批失败只影响本批
@@ -659,18 +710,41 @@ class EltdxProvider:
         if not events:
             return []
         events.sort(key=lambda item: item[0])
+        today_bj = _now_dt().date()
+        first_ex = events[0][0]
+        last_ex = end or events[-1][0]
+        bar_count = _daily_bar_count(
+            first_ex - timedelta(days=_ADJ_PREV_CLOSE_BACKDAYS),
+            max(last_ex, events[-1][0]),
+            today_bj,
+            floor=20,
+            cap=_ADJ_BAR_COUNT,
+        )
+        closes: dict[date, float] = {}
         try:
-            series = client.bars.get(code, period="day", count=_ADJ_BAR_COUNT, adjust=None,
-                                    all_pages=True, page_size=800)
+            series = client.bars.get(
+                code, period="day", count=bar_count, adjust=None,
+                all_pages=bar_count > 800, page_size=800,
+            )
+            for bar in getattr(series, "bars", ()) or ():
+                day = _compact_date(getattr(bar, "time", None))
+                price = _to_float(getattr(bar, "close", None))
+                if day is not None and price:
+                    closes[day] = price
+            # 长停牌超过 30 天回看窗口时, 回退全量 _ADJ_BAR_COUNT 再试一次
+            if (not closes or min(closes) >= first_ex) and bar_count < _ADJ_BAR_COUNT:
+                series = client.bars.get(
+                    code, period="day", count=_ADJ_BAR_COUNT, adjust=None,
+                    all_pages=True, page_size=800,
+                )
+                for bar in getattr(series, "bars", ()) or ():
+                    day = _compact_date(getattr(bar, "time", None))
+                    price = _to_float(getattr(bar, "close", None))
+                    if day is not None and price:
+                        closes[day] = price
         except Exception as exc:  # noqa: BLE001
             logger.warning("eltdx 除权配价 %s 失败: %s", std, exc)
             return []
-        closes: dict[date, float] = {}
-        for bar in getattr(series, "bars", ()) or ():
-            day = _compact_date(getattr(bar, "time", None))
-            price = _to_float(getattr(bar, "close", None))
-            if day is not None and price:
-                closes[day] = price
         if not closes:
             return []
         dates = sorted(closes)
@@ -708,47 +782,16 @@ class EltdxProvider:
     # ------------------------------------------------------------------ 分钟K
     def get_minute(self, symbols, start_time=None, end_time=None, asset_type="stock",
                    freq="1m", on_chunk_done=None) -> pl.DataFrame:
-        from concurrent.futures import ThreadPoolExecutor
-
+        """分钟K (与 TickFlow/Fuyao 一致, 直接聚合 iter_minute, 保持单一路径)."""
         if freq not in ("1m", "1", "min", "1min"):
             raise ProviderRequestError(f"eltdx 只支持 1m 分钟K, 收到 freq={freq}")
-        symbol_list = [str(s) for s in (symbols or []) if s]
-        if not symbol_list:
-            return pl.DataFrame(schema=_MINUTE_SCHEMA)
-        start = _compact_date(start_time)
-        end = _compact_date(end_time) or date.today()
-        if start is None:
-            start = end - timedelta(days=5)
-        days = _window_days(start, min(end, date.today()))
-        if not days:
-            return pl.DataFrame(schema=_MINUTE_SCHEMA)
-        client = get_client()
-        today = datetime.now(_BEIJING).date()
-        total = len(symbol_list) * len(days)
-        done = [0]
-        lock = threading.Lock()
-
-        def work(job) -> pl.DataFrame | None:
-            symbol, day = job
-            rows = self._minute_rows(client, symbol, day, today)
-            with lock:
-                done[0] += 1
-                current = done[0]
-            if on_chunk_done:
-                on_chunk_done(current, total)
-            return rows
-
-        # 本地构建 (1.0.15+local1): 历史分钟批量取数。
-        # 原实现 (标的 × 交易日) 逐个任务, 每个任务一次 7709 往返。
-        # eltdx 原生 minutes.history 支持 code 传 list + batch_size (见 eltdx/api/minutes.py),
-        # 这里按「交易日」分批, 批内一次取回该日全部标的。
-        frames: list[pl.DataFrame] = []
-        for day in days:
-            batch_frames = self._minute_rows_batch(client, symbol_list, day, today)
-            frames.extend(batch_frames)
-            if on_chunk_done:
-                on_chunk_done(min(total, done[0] + len(symbol_list)), total)
-            done[0] += len(symbol_list)
+        frames = [
+            frame for frame in self.iter_minute(
+                symbols, start_time=start_time, end_time=end_time,
+                asset_type=asset_type, freq=freq, on_chunk_done=on_chunk_done,
+            )
+            if not frame.is_empty()
+        ]
         if not frames:
             return pl.DataFrame(schema=_MINUTE_SCHEMA)
         return pl.concat(frames, how="diagonal_relaxed")
@@ -757,82 +800,64 @@ class EltdxProvider:
         self, symbols, start_time=None, end_time=None, asset_type: str = "stock",
         freq: str = "1m", on_chunk_done=None,
     ) -> Iterator[pl.DataFrame]:
-        """流式分钟K(v1.0.5, plugin_api_version:1 可选能力).
+        """流式分钟K(v1.0.17: 接入按日批量取数 + 放大 yield 帧).
 
-        宿主做历史分钟同步时会把「完整标的列表 + 完整时间窗」一次性交进来,
-        分批、时间分段、限频、同源兜底全部由插件负责(见 TSP
-        docs/external-data-source-packages.md)。这里按 (交易日 × 标的) 串行取数,
-        累积到帧阈值就 yield 一帧, 每完成一个任务回调一次进度。
+        1.0.15+local1 只批量化了 get_minute(), 但宿主 minute_stream.py 优先调用
+        iter_minute(), 导致仍走逐只 (sym, day) + sleep(0.08) + 50 只一帧。
+        这里按「交易日 × _MINUTE_BATCH(200 只)」复用 _minute_rows_batch(),
+        按 _MINUTE_OUTPUT_SYMBOLS(1000) / _MINUTE_OUTPUT_ROWS(25 万) 分帧 yield,
+        且每个交易日结束立即 flush, 确保每帧只落单个日期分区。
 
         约定:
         - on_chunk_done(cur, total) 的异常(含取消)原样向上抛, 不吞不包装。
-        - 单标的取数失败已在 _minute_rows 内降级并返回 None, 不中断整体遍历;
-          若整窗无任何数据则自然结束(不 yield 空帧), 由宿主判定为空结果。
+        - 单批异常已在 _minute_rows_batch 内降级为逐只回退; 整窗无数据时自然结束。
         """
         if freq not in ("1m", "1", "min", "1min") or not symbols:
-            if on_chunk_done:
-                on_chunk_done(0, 0)
             return
         symbol_list = [str(s) for s in symbols if s]
         if not symbol_list:
-            if on_chunk_done:
-                on_chunk_done(0, 0)
             return
+        today = _now_dt().date()
         start = _compact_date(start_time)
-        end = _compact_date(end_time) or date.today()
+        end = _compact_date(end_time) or today
         if start is None:
             start = end - timedelta(days=5)
-        days = _window_days(start, min(end, date.today()))
+        days = _window_days(start, min(end, today))
         # v1.0.7: 按时间窗剔除没有新数据的天(收盘后增量同步可整批跳过)。
         days = _filter_days_by_window(days, start_time, end_time)
         if not days:
-            if on_chunk_done:
-                on_chunk_done(0, 0)
             return
 
-        from concurrent.futures import ThreadPoolExecutor
-
         client = get_client()
-        today = datetime.now(_BEIJING).date()
-        jobs = [(sym, day) for day in days for sym in symbol_list]
-        total = len(jobs)
+        total = len(symbol_list) * len(days)
         done = 0
         failed = 0
-        parts: list[pl.DataFrame] = []
-        pending = 0
-        lock = threading.Lock()
 
-        def work(job):
-            """单 (标的, 交易日) 取数; 节流放在 worker 内, 实现"每线程独立限频"。"""
-            sym, day = job
-            rows = self._minute_rows(client, sym, day, today)
-            time.sleep(_MINUTE_INTERVAL_S)
-            return rows
-
-        # v1.0.6: 串行 → 并发。原实现按任务逐个 sleep(0.08s), 全市场一天要 9.6 分钟;
-        # 并发后总吞吐约 8 倍(实测 5579 只从 9.6 分钟降到约 1.5 分钟)。
-        # 单线程内部仍保留 0.08s 节流, 单个连接的压力与串行时一致, 不额外压服务器。
-        with ThreadPoolExecutor(max_workers=_MINUTE_WORKERS) as pool:
-            # pool.map 保序, 保证 on_chunk_done 的进度单调递增。
-            for rows in pool.map(work, jobs):
-                done += 1
-                # 进度回调的异常必须原样传播(取消/中断由宿主控制), 因此不做 try 包裹。
+        for day in days:
+            parts: list[pl.DataFrame] = []
+            pending = 0
+            for offset in range(0, len(symbol_list), _MINUTE_BATCH):
+                chunk = symbol_list[offset:offset + _MINUTE_BATCH]
+                batch_frames = self._minute_rows_batch(client, chunk, day, today)
+                done += len(chunk)
+                failed += max(0, len(chunk) - len(batch_frames))
+                # 进度回调在 try 外, 取消异常必须原样传播给宿主。
                 if on_chunk_done:
                     on_chunk_done(done, total)
-                if rows is not None and not rows.is_empty():
-                    parts.append(rows)
-                    pending += rows.height
-                else:
-                    with lock:
-                        failed += 1
+                for frame in batch_frames:
+                    if not frame.is_empty():
+                        parts.append(frame)
+                        pending += frame.height
                 if parts and (pending >= _MINUTE_OUTPUT_ROWS
                               or len(parts) >= _MINUTE_OUTPUT_SYMBOLS):
                     yield pl.concat(parts, how="diagonal_relaxed")
                     parts = []
                     pending = 0
-        if parts:
-            yield pl.concat(parts, how="diagonal_relaxed")
-        # v1.0.6 失败可见性: 过去静默跳过, 用户看到行数变少却不知情。
+                if _MINUTE_BATCH_THROTTLE_S > 0 and offset + _MINUTE_BATCH < len(symbol_list):
+                    time.sleep(_MINUTE_BATCH_THROTTLE_S)
+            if parts:
+                yield pl.concat(parts, how="diagonal_relaxed")
+
         if failed:
             logger.warning(
                 "iter_minute 完成: %d/%d 个 (标的×交易日) 无数据或取数失败"
@@ -842,11 +867,13 @@ class EltdxProvider:
 
     def _minute_rows_batch(self, client, symbols: list[str], day: date,
                           today: date) -> list[pl.DataFrame]:
-        """批量取「同一交易日」的多只标的 1m K (本地构建 1.0.15+local1)。
+        """批量取「同一交易日」的多只标的 1m K.
 
-        与 _minute_rows 的口径完全一致, 只是把「逐只一次往返」换成
-        「一次请求取回整批」(eltdx 原生 minutes.history / bars.get 支持 code 传 list)。
-        批量失败或个别标的取不到时, 逐只回退 _minute_rows, 保证语义不变。
+        - 当日 (day >= today): 优先批量 bars.get(period='1m', count=240) 保留真实 OHLC,
+          并复用 _bars_to_minute_frame 做跨日过滤与 13:00→11:30 纠正; 缺失标的再批量补
+          minutes.today。
+        - 历史日 (day < today): 批量 minutes.history(codes, day, batch_size=8)。
+        批量调用异常时逐只回退 _minute_rows。
         """
         if not symbols:
             return []
@@ -854,12 +881,54 @@ class EltdxProvider:
         out: list[pl.DataFrame] = []
         try:
             if day >= today:
-                series_map = client.minutes.today(codes, batch_size=_MINUTE_BATCH_WORKERS)
-            else:
-                series_map = client.minutes.history(codes, day, batch_size=_MINUTE_BATCH_WORKERS)
+                found_symbols: set[str] = set()
+                try:
+                    bar_map = client.bars.get(
+                        codes, period="1m", count=240, all_pages=False,
+                        batch_size=_MINUTE_BATCH_WORKERS,
+                    )
+                except Exception as exc:  # noqa: BLE001 — 当日 bars 批量失败时降级 minutes.today
+                    logger.warning("eltdx bars.get(1m) 批量 %s 失败(%d 只), 降级 minutes.today: %s",
+                                   day, len(symbols), exc)
+                    bar_map = {}
+                if isinstance(bar_map, dict):
+                    for symbol in symbols:
+                        code = to_tdx(symbol)
+                        series = bar_map.get(code)
+                        raw_bars = getattr(series, "bars", ()) or ()
+                        if not raw_bars:
+                            continue
+                        frame, _stats = _bars_to_minute_frame(to_std(symbol), raw_bars, day)
+                        if frame is not None and not frame.is_empty():
+                            out.append(frame)
+                            found_symbols.add(symbol)
+                missing = [s for s in symbols if s not in found_symbols]
+                if missing:
+                    missing_codes = [to_tdx(s) for s in missing]
+                    try:
+                        series_map = client.minutes.today(missing_codes, batch_size=_MINUTE_BATCH_WORKERS)
+                        for symbol in missing:
+                            code = to_tdx(symbol)
+                            series = series_map.get(code) if isinstance(series_map, dict) else None
+                            points = getattr(series, "points", ()) or ()
+                            if not points:
+                                continue
+                            frame = self._points_to_frame(symbol, points, day)
+                            if frame is not None and not frame.is_empty():
+                                out.append(frame)
+                    except Exception as exc:  # noqa: BLE001 — 仅对缺失标的逐只回退, 不重拉已成功标的
+                        logger.warning("eltdx minutes.today 批量 %s 失败(%d 只), 逐只回退: %s",
+                                       day, len(missing), exc)
+                        for symbol in missing:
+                            frame = self._minute_rows(client, symbol, day, today)
+                            if frame is not None and not frame.is_empty():
+                                out.append(frame)
+                return out
+
+            series_map = client.minutes.history(codes, day, batch_size=_MINUTE_BATCH_WORKERS)
             for symbol in symbols:
                 code = to_tdx(symbol)
-                series = series_map.get(code)
+                series = series_map.get(code) if isinstance(series_map, dict) else None
                 points = getattr(series, "points", ()) or ()
                 if not points:
                     continue
@@ -937,64 +1006,16 @@ class EltdxProvider:
                 ser_obj = result.get(code) if isinstance(result, dict) else result
                 raw_bars = getattr(ser_obj, "bars", ()) or ()
                 if raw_bars:
-                    rows: list[dict] = []
-                    foreign = 0   # 跨日行(前一交易日尾巴)
-                    unparsed = 0  # time 字段不是 datetime
-                    relabeled = 0 # 13:00 错标纠正为 11:30 的根数
-                    dropped_1300 = 0  # 下午开盘后丢弃的 13:00 错位根数
-                    for b in raw_bars:
-                        t = getattr(b, "time", None)
-                        if t is None:
-                            continue
-                        if not hasattr(t, "hour"):
-                            # v1.0.9: 原实现用 now() 顶替, 会静默造出错误时间戳。
-                            # 宁可丢弃并计数, 也不产出自认为正确的脏数据。
-                            unparsed += 1
-                            continue
-                        stamp = datetime(t.year, t.month, t.day, t.hour, t.minute)
-                        # v1.0.9 关键修复: bars.get(count=240) 返回的是「最近 240 根」,
-                        # 盘中只走了几十根时会回溯到前一交易日。实测 09:52 查询当日,
-                        # 拿到 11-23 的 218 根 + 11-24 的 22 根, 分时图会混入昨天尾巴。
-                        # 这里按目标交易日过滤, 只保留当天的分钟。
-                        if stamp.date() != day:
-                            foreign += 1
-                            continue
-                        # v1.0.11 修复: TDX 会把「上午最后一根(11:29~11:30)」错标成 13:00
-                        # (实测 11-23 全市场 5584 只里有 11 只是这种标签; 而盘中同步时
-                        # 全部标的都会这样)。后果: 分时图在下午开盘前就冒出一个 13:00 点,
-                        # 且按 11:30 做跨标的查询会漏掉几乎全部标的。
-                        # 判断无歧义: 当前时间还没到 13:00, 标签却是 13:00 → 它是上午收盘那根。
-                        # v1.0.12: TDX 的分钟帧在午休边界整体错位一格 ——
-                        #   上午只发 09:31~11:29 (119 根)，把「11:29~11:30 收盘」那根
-                        #   标成 13:00；真正的下午第一分钟是 13:01 起。
-                        #   全天因此正好 240 根(119+1+120)，但标签是错的。
-                        # 处理：无论上午还是下午，这根都改标为 11:30。
-                        #   不能只在上下午某一侧纠正 —— 实测下午开盘后 TDX 依然不发 11:30，
-                        #   若下午选择"丢弃"，全天就少了上午收盘那根（239 而非 240）。
-                        #   改标后全天 = 119(09:31~11:29) + 1(11:30) + 120(13:01~15:00) = 240，与标准一致。
-                        if (stamp.hour, stamp.minute) == (13, 0):
-                            stamp = stamp.replace(hour=11, minute=30)
-                            relabeled += 1
-                        vol = float(getattr(b, "volume_lots", 0) or 0)
-                        amt = _to_float(getattr(b, "amount", None)) or 0.0
-                        rows.append({
-                            "symbol": std,
-                            "datetime": stamp,
-                            "open": _to_float(b.open),
-                            "high": _to_float(b.high),
-                            "low": _to_float(b.low),
-                            "close": _to_float(b.close),
-                            "volume": vol,
-                            "amount": amt,
-                        })
-                    if foreign or unparsed or relabeled or dropped_1300:
+                    frame, stats = _bars_to_minute_frame(std, raw_bars, day)
+                    if stats["foreign"] or stats["unparsed"] or stats["relabeled"]:
                         logger.info(
-                            "eltdx _minute_rows %s %s: 过滤跨日 %d 根 / 时间不可解析 %d 根 / 13:00→11:30 纠正 %d 根 / 丢弃错位 13:00 %d 根, 保留当日 %d 根",
-                            std, day, foreign, unparsed, relabeled, dropped_1300, len(rows),
+                            "eltdx _minute_rows %s %s: 过滤跨日 %d 根 / 时间不可解析 %d 根 / 13:00→11:30 纠正 %d 根, 保留当日 %d 根",
+                            std, day, stats["foreign"], stats["unparsed"], stats["relabeled"],
+                            frame.height if frame is not None else 0,
                         )
-                    if rows:
-                        logger.info("eltdx _minute_rows %s %s: got %d bars from bars.get(1m)", std, day, len(rows))
-                        return pl.DataFrame(rows, schema=_MINUTE_SCHEMA)
+                    if frame is not None and not frame.is_empty():
+                        logger.info("eltdx _minute_rows %s %s: got %d bars from bars.get(1m)", std, day, frame.height)
+                        return frame
             except Exception as exc:  # noqa: BLE001
                 logger.warning("eltdx bars.get(1m) %s %s 失败, 降级 minutes.history: %s",
                                std, day, exc)
@@ -1026,41 +1047,7 @@ class EltdxProvider:
             logger.warning("eltdx 分钟K %s %s 失败: %s", std, day, exc)
             return None
         points = getattr(series, "points", ()) or ()
-        rows: list[dict] = []
-        prev_amount = 0.0
-        cum_volume = 0.0
-        for point in points:
-            label = str(getattr(point, "time_label", "") or "")
-            if ":" not in label:
-                continue
-            try:
-                hour, minute = (int(x) for x in label.split(":")[:2])
-                stamp = datetime(day.year, day.month, day.day, hour, minute)
-            except (TypeError, ValueError):
-                continue
-            price = _to_float(getattr(point, "price", None))
-            if price is None:
-                continue
-            volume = float(getattr(point, "volume", 0) or 0)
-            avg = _to_float(getattr(point, "avg_price", None))
-            if avg and avg > 0:
-                cum_volume += volume
-                cum_amount = avg * cum_volume * 100
-                amount = round(cum_amount - prev_amount, 2)
-                prev_amount = cum_amount
-            else:
-                amount = round(price * volume * 100, 2)
-            rows.append({
-                "symbol": std,
-                "datetime": stamp,
-                "open": price,
-                "high": price,
-                "low": price,
-                "close": price,
-                "volume": volume,
-                "amount": amount,
-            })
-        return pl.DataFrame(rows, schema=_MINUTE_SCHEMA) if rows else None
+        return self._points_to_frame(symbol, points, day) if points else None
 
     def get_realtime(self, universes=None, symbols=None) -> list[dict]:
         """全市场快照。软失败返回 [] (契约: 不可抛)。"""

@@ -8,6 +8,36 @@
 
 ---
 
+## [1.0.18] — 2026-12-21
+
+### 修复
+
+- **分钟 K `iter_minute` 空窗口早退不再调用 `on_chunk_done(0, 0)`**：
+  - 当分钟线已追齐到当日收盘（`days = []`）、标的为空或周期不支持时，宿主 `daily_pipeline.py` 的 `_minute_chunk_progress` 直接执行 `3 * cur / tot`、`100 * cur / tot`（未判零），触发 `ZeroDivisionError: division by zero`。
+  - 现与 `iter_daily` / `get_adj_factor` 保持一致，空任务早退时直接 `return` 不上报 `(0, 0)`。
+
+## [1.0.17] — 2026-12-21
+
+### 修复（对齐 TickFlow / Fuyao 插件实现，消除多余请求与写放大）
+
+- **分钟 K `iter_minute` 接入按日批量接口 `_minute_rows_batch`，并放大分帧阈值**：
+  - `1.0.15+local1` 仅批量化了 `get_minute()`，但宿主 `minute_stream.py` 优先调用 `iter_minute()`，
+    导致实际同步仍走旧的 `(标的 × 交易日)` 逐只任务 + `sleep(0.08)` + 每 50 只 yield 一帧。
+  - 现改为按「交易日 × `_MINUTE_BATCH`（200 只）」复用 `_minute_rows_batch()`，
+    分帧阈值从 `50 只 / 10 万行` 提升至 `1000 只 / 25 万行`（单日结束立即 flush，保证每帧只落单日分区），
+    全市场单日宿主分区重写次数从 ~112 次降到 ~6 次（约 18 倍）。
+  - `get_minute()` 改为直接聚合 `iter_minute()`（对齐 TickFlow / Fuyao 单一实现路径）。
+  - 当日（`day >= today`）批量路径优先调用 `bars.get(period='1m', count=240, batch_size=8)` 保留真实 OHLC
+    及跨日过滤 / `13:00→11:30` 错标纠正，仅对缺失标的批量补 `minutes.today`。
+  - 抽取共用辅助函数 `_bars_to_minute_frame()`，并让 `_minute_rows()` 复用 `_points_to_frame()`。
+  - 进度回调 `on_chunk_done` 置于 `try` 之外，确保宿主取消异常原样传播。
+
+- **日 K `iter_daily` 与除权配价 `_adj_one` 收窄 `bars.get` 的 `count` 请求根数**：
+  - 新增 `_daily_bar_count(start, end, today)`，按 `[start, max(end, today)]` 计算所需根数
+    （兼容 `end << today` 的历史单日补拉场景），去掉原 `max(60, ...)` 保底：
+    `[today, today]` 从 60 根降到 10 根，且 `count <= 800` 时不再传 `all_pages=True`。
+  - `_adj_one` 同样按最早除权日前 30 天估算所需根数（长停牌时自动回退 `_ADJ_BAR_COUNT=3000`）。
+
 ## [1.0.16] — 2026-12-20
 
 ### 修复（批量同步性能 · 实测瓶颈）
